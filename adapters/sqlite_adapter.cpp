@@ -1,0 +1,372 @@
+// SQLite adapter implementation
+#include <sqlite3.h>
+
+namespace stagi {
+
+class SQLiteAdapter : public DatabaseAdapter {
+private:
+    std::string db_path;
+    sqlite3* db;
+    bool connected;
+    bool in_transaction;
+    
+public:
+    SQLiteAdapter(const std::string& conn_str) 
+        : db_path(conn_str), db(nullptr), connected(false), in_transaction(false) {}
+    
+    ~SQLiteAdapter() {
+        if (connected) disconnect();
+    }
+    
+    void connect() override {
+        if (db_path.empty()) {
+            throw std::runtime_error("SQLite: Empty database path");
+        }
+        
+        int rc = sqlite3_open(db_path.c_str(), &db);
+        if (rc != SQLITE_OK) {
+            std::string error = sqlite3_errmsg(db);
+            sqlite3_close(db);
+            throw std::runtime_error("SQLite: Failed to open database: " + error);
+        }
+        
+        connected = true;
+    }
+    
+    void disconnect() override {
+        if (in_transaction) {
+            rollback();
+        }
+        if (db) {
+            sqlite3_close(db);
+            db = nullptr;
+        }
+        connected = false;
+    }
+    
+    bool is_connected() override {
+        return connected && db != nullptr;
+    }
+    
+    Schema introspect_schema() override {
+        if (!connected) throw std::runtime_error("Not connected");
+        
+        Schema schema;
+        
+        // Get all tables
+        const char* sql = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'";
+        sqlite3_stmt* stmt;
+        
+        if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+            throw std::runtime_error("Failed to query tables: " + std::string(sqlite3_errmsg(db)));
+        }
+        
+        std::vector<std::string> table_names;
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const char* name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+            if (name) table_names.push_back(name);
+        }
+        sqlite3_finalize(stmt);
+        
+        // Get schema for each table
+        for (const auto& table_name : table_names) {
+            Table table;
+            table.name = table_name;
+            
+            std::string pragma_sql = "PRAGMA table_info(" + table_name + ")";
+            if (sqlite3_prepare_v2(db, pragma_sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+                continue;
+            }
+            
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                Column col;
+                col.name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+                col.type = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+                col.nullable = sqlite3_column_int(stmt, 3) == 0;
+                const char* dflt = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4));
+                col.default_value = dflt ? dflt : "";
+                col.primary_key = sqlite3_column_int(stmt, 5) > 0;
+                table.columns.push_back(col);
+            }
+            sqlite3_finalize(stmt);
+            
+            schema.tables.push_back(table);
+        }
+        
+        return schema;
+    }
+    
+    void create_table(const Table& table) override {
+        if (!connected) throw std::runtime_error("Not connected");
+        
+        std::stringstream sql;
+        sql << "CREATE TABLE IF NOT EXISTS " << table.name << " (";
+        
+        std::vector<std::string> pk_cols;
+        for (size_t i = 0; i < table.columns.size(); ++i) {
+            const auto& col = table.columns[i];
+            sql << col.name << " " << col.type;
+            if (!col.nullable) sql << " NOT NULL";
+            if (!col.default_value.empty()) sql << " DEFAULT " << col.default_value;
+            if (col.primary_key) pk_cols.push_back(col.name);
+            if (i < table.columns.size() - 1) sql << ", ";
+        }
+        
+        if (!pk_cols.empty()) {
+            sql << ", PRIMARY KEY (";
+            for (size_t i = 0; i < pk_cols.size(); ++i) {
+                sql << pk_cols[i];
+                if (i < pk_cols.size() - 1) sql << ", ";
+            }
+            sql << ")";
+        }
+        
+        sql << ")";
+        
+        char* err_msg = nullptr;
+        if (sqlite3_exec(db, sql.str().c_str(), nullptr, nullptr, &err_msg) != SQLITE_OK) {
+            std::string error = err_msg ? err_msg : "Unknown error";
+            sqlite3_free(err_msg);
+            throw std::runtime_error("Failed to create table: " + error);
+        }
+    }
+    
+    void create_index(const std::string& table_name, const Index& index) override {
+        if (!connected) throw std::runtime_error("Not connected");
+        
+        std::stringstream sql;
+        sql << "CREATE ";
+        if (index.unique) sql << "UNIQUE ";
+        sql << "INDEX IF NOT EXISTS " << index.name << " ON " << table_name << " (";
+        for (size_t i = 0; i < index.columns.size(); ++i) {
+            sql << index.columns[i];
+            if (i < index.columns.size() - 1) sql << ", ";
+        }
+        sql << ")";
+        
+        char* err_msg = nullptr;
+        if (sqlite3_exec(db, sql.str().c_str(), nullptr, nullptr, &err_msg) != SQLITE_OK) {
+            std::string error = err_msg ? err_msg : "Unknown error";
+            sqlite3_free(err_msg);
+            throw std::runtime_error("Failed to create index: " + error);
+        }
+    }
+    
+    size_t get_row_count(const std::string& table_name) override {
+        if (!connected) throw std::runtime_error("Not connected");
+        
+        std::string sql = "SELECT COUNT(*) FROM " + table_name;
+        sqlite3_stmt* stmt;
+        
+        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+            throw std::runtime_error("Failed to count rows: " + std::string(sqlite3_errmsg(db)));
+        }
+        
+        size_t count = 0;
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            count = sqlite3_column_int64(stmt, 0);
+        }
+        sqlite3_finalize(stmt);
+        
+        return count;
+    }
+    
+    DataChunk read_chunk(const std::string& table_name, size_t offset, size_t limit) override {
+        if (!connected) throw std::runtime_error("Not connected");
+        
+        DataChunk chunk;
+        chunk.table_name = table_name;
+        chunk.chunk_id = offset / limit;
+        
+        std::stringstream sql;
+        sql << "SELECT * FROM " << table_name << " LIMIT " << limit << " OFFSET " << offset;
+        
+        sqlite3_stmt* stmt;
+        if (sqlite3_prepare_v2(db, sql.str().c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+            throw std::runtime_error("Failed to read chunk: " + std::string(sqlite3_errmsg(db)));
+        }
+        
+        int col_count = sqlite3_column_count(stmt);
+        std::vector<std::string> col_names;
+        for (int i = 0; i < col_count; ++i) {
+            col_names.push_back(sqlite3_column_name(stmt, i));
+        }
+        
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            std::map<std::string, std::string> row;
+            for (int i = 0; i < col_count; ++i) {
+                const char* val = reinterpret_cast<const char*>(sqlite3_column_text(stmt, i));
+                row[col_names[i]] = val ? val : "";
+            }
+            chunk.rows.push_back(row);
+        }
+        sqlite3_finalize(stmt);
+        
+        return chunk;
+    }
+    
+    void write_chunk(const DataChunk& chunk) override {
+        if (!connected) throw std::runtime_error("Not connected");
+        if (chunk.rows.empty()) return;
+        
+        std::vector<std::string> columns;
+        for (const auto& [col, _] : chunk.rows[0]) {
+            columns.push_back(col);
+        }
+        
+        std::stringstream sql;
+        sql << "INSERT INTO " << chunk.table_name << " (";
+        for (size_t i = 0; i < columns.size(); ++i) {
+            sql << columns[i];
+            if (i < columns.size() - 1) sql << ", ";
+        }
+        sql << ") VALUES (";
+        for (size_t i = 0; i < columns.size(); ++i) {
+            sql << "?";
+            if (i < columns.size() - 1) sql << ", ";
+        }
+        sql << ")";
+        
+        sqlite3_stmt* stmt;
+        if (sqlite3_prepare_v2(db, sql.str().c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+            throw std::runtime_error("Failed to prepare insert: " + std::string(sqlite3_errmsg(db)));
+        }
+        
+        for (const auto& row : chunk.rows) {
+            for (size_t i = 0; i < columns.size(); ++i) {
+                const auto& value = row.at(columns[i]);
+                sqlite3_bind_text(stmt, i + 1, value.c_str(), -1, SQLITE_TRANSIENT);
+            }
+            
+            if (sqlite3_step(stmt) != SQLITE_DONE) {
+                sqlite3_finalize(stmt);
+                throw std::runtime_error("Failed to insert row: " + std::string(sqlite3_errmsg(db)));
+            }
+            sqlite3_reset(stmt);
+        }
+        sqlite3_finalize(stmt);
+    }
+    
+    void begin_transaction() override {
+        if (!connected) throw std::runtime_error("Not connected");
+        char* err_msg = nullptr;
+        if (sqlite3_exec(db, "BEGIN TRANSACTION", nullptr, nullptr, &err_msg) != SQLITE_OK) {
+            std::string error = err_msg ? err_msg : "Unknown error";
+            sqlite3_free(err_msg);
+            throw std::runtime_error("Failed to begin transaction: " + error);
+        }
+        in_transaction = true;
+    }
+    
+    void commit() override {
+        if (!connected) throw std::runtime_error("Not connected");
+        char* err_msg = nullptr;
+        if (sqlite3_exec(db, "COMMIT", nullptr, nullptr, &err_msg) != SQLITE_OK) {
+            std::string error = err_msg ? err_msg : "Unknown error";
+            sqlite3_free(err_msg);
+            throw std::runtime_error("Failed to commit: " + error);
+        }
+        in_transaction = false;
+    }
+    
+    void rollback() override {
+        if (!connected) throw std::runtime_error("Not connected");
+        char* err_msg = nullptr;
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, &err_msg);
+        if (err_msg) sqlite3_free(err_msg);
+        in_transaction = false;
+    }
+    
+    void create_savepoint(const std::string& name) override {
+        if (!connected) throw std::runtime_error("Not connected");
+        std::string sql = "SAVEPOINT " + name;
+        char* err_msg = nullptr;
+        if (sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &err_msg) != SQLITE_OK) {
+            std::string error = err_msg ? err_msg : "Unknown error";
+            sqlite3_free(err_msg);
+            throw std::runtime_error("Failed to create savepoint: " + error);
+        }
+    }
+    
+    void rollback_to_savepoint(const std::string& name) override {
+        if (!connected) throw std::runtime_error("Not connected");
+        std::string sql = "ROLLBACK TO " + name;
+        char* err_msg = nullptr;
+        sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &err_msg);
+        if (err_msg) sqlite3_free(err_msg);
+    }
+    
+    std::string compute_checksum(const std::string& table_name) override {
+        if (!connected) throw std::runtime_error("Not connected");
+        
+        size_t hash = get_row_count(table_name);
+        
+        std::string sql = "SELECT * FROM " + table_name;
+        sqlite3_stmt* stmt;
+        
+        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
+            int col_count = sqlite3_column_count(stmt);
+            
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                for (int i = 0; i < col_count; ++i) {
+                    const char* val = reinterpret_cast<const char*>(sqlite3_column_text(stmt, i));
+                    if (val) {
+                        for (const char* p = val; *p; ++p) {
+                            hash = hash * 31 + *p;
+                        }
+                    }
+                }
+            }
+            sqlite3_finalize(stmt);
+        }
+        
+        std::stringstream ss;
+        ss << std::hex << hash;
+        return ss.str();
+    }
+    
+    Capabilities get_capabilities() override {
+        Capabilities caps;
+        caps.supports_transactions = true;
+        caps.supports_savepoints = true;
+        caps.supports_parallel_writes = false;
+        caps.supports_bulk_insert = true;
+        caps.max_batch_size = 500;
+        return caps;
+    }
+    
+    std::string map_type(const std::string& source_type) override {
+        std::string upper_type = to_upper(source_type);
+        
+        if (upper_type.find("INT") != std::string::npos) return "INTEGER";
+        if (upper_type.find("CHAR") != std::string::npos || 
+            upper_type.find("TEXT") != std::string::npos) return "TEXT";
+        if (upper_type.find("REAL") != std::string::npos || 
+            upper_type.find("FLOAT") != std::string::npos ||
+            upper_type.find("DOUBLE") != std::string::npos) return "REAL";
+        if (upper_type.find("BLOB") != std::string::npos || 
+            upper_type.find("BINARY") != std::string::npos) return "BLOB";
+        
+        return "TEXT";
+    }
+    
+private:
+    std::string to_upper(const std::string& str) {
+        std::string result = str;
+        std::transform(result.begin(), result.end(), result.begin(), ::toupper);
+        return result;
+    }
+};
+
+// Register SQLite adapter
+struct SQLiteAdapterRegistrar {
+    SQLiteAdapterRegistrar() {
+        AdapterFactory::register_adapter("sqlite", [](const std::string& conn) {
+            return std::make_unique<SQLiteAdapter>(conn);
+        });
+    }
+};
+
+static SQLiteAdapterRegistrar sqlite_registrar;
+
+} // namespace stagi

@@ -1,0 +1,460 @@
+# STAGI - Database Migration Engine
+
+## What You're Building
+
+Build a C++ database migration engine called **Stagi** that safely moves data between different database systems (SQLite, PostgreSQL, MySQL, etc.) with zero risk to the source database.
+
+**Core Promise:** Either the migration completes perfectly, or nothing happens at all. No partial migrations. No manual cleanup. No corruption.
+
+---
+
+## Critical Rules (Never Break These)
+
+1. **Source database is READ-ONLY** - Never modify it. Open connections in read-only mode when possible.
+2. **Target database is disposable until the end** - All work happens in a shadow/temporary area. Only commit at the very end atomically.
+3. **Every step must be logged** - If the system crashes, it must know exactly where it was and resume or rollback.
+4. **Failure is normal** - Design for crashes, power loss, network drops, disk full. Recovery must be deterministic.
+5. **No database-specific code in core logic** - Use adapters. Adding a new database should never touch the core engine.
+
+---
+
+## System Architecture
+
+Build four separate components with clear boundaries:
+
+### 1. Core Engine (Database-Agnostic Brain)
+
+**What it does:**
+- Orchestrates the entire migration process
+- Manages transaction lifecycle
+- Handles logging and recovery
+- Tracks progress
+- Verifies consistency
+- Loads and manages database adapters
+
+**What it DOESN'T know:**
+- Anything about PostgreSQL, MySQL, SQLite, or any specific database
+- SQL syntax or database-specific features
+
+**Key responsibilities:**
+- State machine management (pre-flight → snapshot → prepare → migrate → verify → commit → cleanup)
+- Recovery journal management
+- Plugin/adapter registration and lifecycle
+
+---
+
+### 2. Database Adapter Layer (Pluggable)
+
+**What you need to implement:**
+
+Create an abstract `DatabaseAdapter` interface that every database must implement:
+
+```cpp
+class DatabaseAdapter {
+public:
+    // Schema operations
+    virtual Schema introspectSchema() = 0;
+    virtual void createSchema(const Schema& schema) = 0;
+    
+    // Data operations
+    virtual DataStream readTable(const Table& table, size_t chunkSize) = 0;
+    virtual void writeChunk(const Table& table, const DataChunk& chunk) = 0;
+    
+    // Transaction control
+    virtual void beginTransaction() = 0;
+    virtual void commit() = 0;
+    virtual void rollback() = 0;
+    virtual void createSavepoint(const string& name) = 0;
+    
+    // Capabilities
+    virtual Capabilities getCapabilities() = 0;
+    
+    // Verification
+    virtual size_t getRowCount(const Table& table) = 0;
+    virtual string computeChecksum(const Table& table) = 0;
+};
+```
+
+**Concrete adapters to build:**
+- `SQLiteAdapter`
+- `PostgresAdapter`
+- `MySQLAdapter`
+
+Each adapter handles:
+- Schema introspection (reading table structures, columns, types, constraints)
+- Type mapping (SQLite INTEGER → PostgreSQL BIGINT)
+- Bulk data extraction (efficient chunked reads)
+- Bulk data ingestion (batched writes)
+- Transaction semantics (savepoints, isolation levels)
+- Capability reporting (parallel writes supported? savepoints available?)
+
+**Registration:**
+Adapters register themselves at startup. No hardcoded database list in core.
+
+---
+
+### 3. Migration Execution Engine (The Muscle)
+
+**What it does:**
+- Reads data from source in chunks
+- Writes data to target in batches
+- Runs parallel pipelines when safe (independent tables)
+- Controls backpressure (don't overwhelm memory)
+- Creates checkpoints after each successful chunk
+- Enforces referential integrity order
+- Retries failed chunks with exponential backoff
+
+**Key features:**
+- Chunked processing (configurable chunk size, e.g., 10,000 rows)
+- Parallel table migration (when no foreign key dependencies)
+- Progress tracking (rows migrated, bytes transferred, time elapsed)
+- Memory-efficient streaming (no loading entire tables into RAM)
+
+---
+
+### 4. Control Interfaces
+
+Build two interfaces to the same engine:
+
+#### CLI (Command-Line Interface)
+
+**Purpose:** Quick migrations, scripting, human use
+
+**Example commands:**
+```bash
+# Basic migration
+stagi migrate --source sqlite://./app.db --target postgres://user@localhost/app
+
+# With config file
+stagi migrate --config migrate.yaml
+
+# Check status of running migration
+stagi status --migration-id abc123
+
+# Resume failed migration
+stagi resume --migration-id abc123
+
+# Verify without migrating
+stagi verify --source sqlite://./app.db --target postgres://user@localhost/app
+```
+
+#### Server (Long-Running Daemon)
+
+**Purpose:** Remote control, monitoring, long migrations
+
+**Features:**
+- Runs as background service
+- REST or gRPC API
+- Query migration status
+- Stream logs in real-time
+- Issue commands: pause, resume, abort
+- Multiple concurrent migrations
+
+**API endpoints:**
+```
+POST   /migrations          - Start new migration
+GET    /migrations/:id      - Get status
+POST   /migrations/:id/pause
+POST   /migrations/:id/resume
+DELETE /migrations/:id      - Abort
+GET    /migrations/:id/logs - Stream logs
+```
+
+---
+
+## Configuration File
+
+Use a single YAML file. Make everything explicit. No magic defaults.
+
+**Example `migrate.yaml`:**
+```yaml
+source:
+  type: sqlite
+  path: ./app.db
+  
+target:
+  type: postgres
+  host: localhost
+  port: 5432
+  database: app
+  user: admin
+  password: secret
+  
+migration:
+  # Table filtering
+  include_tables:
+    - users
+    - orders
+    - products
+  exclude_tables:
+    - temp_*
+    - cache_*
+  
+  # Type overrides
+  type_mappings:
+    TEXT: VARCHAR(1000)
+    BLOB: BYTEA
+  
+  # Performance tuning
+  chunk_size: 10000
+  parallel_tables: 4
+  batch_size: 1000
+  
+  # Retry policy
+  max_retries: 3
+  retry_delay_ms: 1000
+  
+  # Verification
+  verification_level: full  # none | basic | full
+  
+  # Backup
+  backup_before_migration: true
+  backup_retention_days: 7
+```
+
+---
+
+## Migration Flow (Step-by-Step)
+
+Implement this exact sequence:
+
+### Stage 1: Pre-Flight Validation
+- Validate both adapters load correctly
+- Check source database connectivity and permissions
+- Check target database connectivity and permissions
+- Verify sufficient disk space on target
+- Confirm target database version compatibility
+- Validate configuration file
+
+**If any check fails:** Stop immediately. Report error. Exit.
+
+---
+
+### Stage 2: Snapshot Source
+- Open read-only connection to source
+- Begin consistent read snapshot (if supported)
+- Lock snapshot timestamp
+- Never lock tables or block writes
+
+---
+
+### Stage 3: Prepare Target
+- Create shadow schema or temporary database (e.g., `app_migration_temp`)
+- Disable foreign key constraints (tracked for later re-enable)
+- Disable triggers (tracked for later re-enable)
+- Log all disabled features
+
+---
+
+### Stage 4: Schema Migration
+- Extract full schema from source (tables, columns, types, indexes, constraints)
+- Map source types to target types using adapter
+- Create tables in target shadow schema
+- Create indexes (optionally defer to after data load)
+- Log schema creation
+
+---
+
+### Stage 5: Data Migration
+- Determine table migration order (respect foreign keys)
+- For each table:
+  - Read chunks from source (e.g., 10,000 rows at a time)
+  - Write batch to target
+  - Checkpoint after each successful chunk
+  - Log progress (rows migrated, percentage complete)
+  - Handle errors: retry chunk up to max_retries, then fail
+
+**Parallelization:**
+- Migrate independent tables in parallel (configurable limit)
+- Single table migration is sequential (maintain order)
+
+---
+
+### Stage 6: Verification
+- **Basic:** Compare row counts for each table
+- **Standard:** Compute and compare checksums per table
+- **Full:** Deep validation - sample random rows and compare values
+
+**If verification fails:** Rollback. Drop shadow schema. Report mismatches. Exit.
+
+---
+
+### Stage 7: Atomic Cutover
+- Re-enable foreign key constraints
+- Re-enable triggers
+- Rename/swap schemas atomically:
+  - Rename current schema to `app_old`
+  - Rename shadow schema to `app`
+- Commit transaction
+
+**This step must be atomic.** Either it all happens or none of it happens.
+
+---
+
+### Stage 8: Cleanup
+- Close source snapshot
+- Drop old schema (after retention period)
+- Clean up temporary files
+- Write final success record to journal
+- Report completion
+
+---
+
+## ACID Guarantees (For the Migration Process Itself)
+
+- **Atomicity:** Migration either completes 100% or leaves zero trace on target
+- **Consistency:** Schema, data, and constraints match exactly after verification
+- **Isolation:** Migration doesn't interfere with live traffic (shadow schema)
+- **Durability:** Every step is logged synchronously. Recovery can replay or rollback deterministically
+
+---
+
+## Logging System (Mandatory)
+
+Implement two separate logs:
+
+### 1. Operational Log (Human-Readable)
+```
+2026-01-14 10:23:45 [INFO] Starting migration: sqlite://app.db → postgres://localhost/app
+2026-01-14 10:23:46 [INFO] Pre-flight validation passed
+2026-01-14 10:23:47 [INFO] Source snapshot created
+2026-01-14 10:23:50 [INFO] Schema migrated: 15 tables, 87 columns
+2026-01-14 10:24:15 [INFO] Table 'users': 50000/50000 rows (100%)
+2026-01-14 10:24:20 [INFO] Table 'orders': 25000/100000 rows (25%)
+```
+
+**Format:** Timestamp, level, message
+**Levels:** DEBUG, INFO, WARN, ERROR
+**Output:** Console and file
+
+### 2. Recovery Journal (Machine-Readable, Append-Only)
+```json
+{"timestamp": "2026-01-14T10:23:45Z", "stage": "preflight", "status": "complete"}
+{"timestamp": "2026-01-14T10:23:47Z", "stage": "snapshot", "status": "complete", "snapshot_id": "abc123"}
+{"timestamp": "2026-01-14T10:23:50Z", "stage": "schema", "status": "complete", "tables": 15}
+{"timestamp": "2026-01-14T10:24:15Z", "stage": "data", "table": "users", "chunk": 5, "rows": 50000, "status": "complete"}
+```
+
+**Purpose:** On crash/restart, read journal to determine last safe state
+**Recovery logic:**
+- If last entry is "complete" for a stage, skip that stage
+- If last entry is "in_progress", resume from last checkpoint
+- If verification failed, rollback and clean up
+
+---
+
+## Backup System
+
+Before touching target database:
+
+1. **Logical Dump:** Export target database to SQL file (if it has existing data)
+2. **Physical Snapshot:** Use database-native snapshot if available (PostgreSQL pg_basebackup, MySQL snapshot)
+
+After successful migration:
+
+3. **Retain backups** for configured retention period (default: 7 days)
+4. **Provide rollback command:** `stagi rollback --migration-id abc123 --backup-id xyz789`
+
+Backups are not optional. They're part of the core system.
+
+---
+
+## Performance Strategy
+
+- **Integer-only row indexing:** Use row IDs, not complex keys for chunking
+- **Zero-copy buffers:** Pass data by reference when possible
+- **Streaming:** Never load entire tables into memory
+- **Parallel pipelines:** Migrate independent tables concurrently
+- **No ORM:** Direct SQL execution through adapters
+- **Explicit memory ownership:** Use smart pointers, RAII, no leaks
+
+This is C++ doing real work, not abstraction layers.
+
+---
+
+## Build System (Unity Build)
+
+Structure the codebase as unity translation units:
+
+```
+src/
+  core/
+    core_unity.cpp          // Includes all core/*.cpp files
+  adapters/
+    adapters_unity.cpp      // Includes all adapter implementations
+  server/
+    server_unity.cpp        // Includes server/API code
+  cli/
+    cli_unity.cpp           // Includes CLI code
+```
+
+**Benefits:**
+- Fast compilation
+- Clear module boundaries
+- Easy to see dependencies
+
+---
+
+## Testing Requirements
+
+Build these test categories:
+
+1. **Unit tests:** Each adapter, core state machine, recovery logic
+2. **Integration tests:** Full migrations between database pairs
+3. **Failure tests:** Kill process mid-migration, verify recovery
+4. **Performance tests:** Large datasets (millions of rows), measure throughput
+5. **Verification tests:** Introduce data corruption, ensure detection
+
+---
+
+## Why This Matters
+
+Every company migrates databases. Most migrations are:
+- Fragile (fail halfway, leave mess)
+- Vendor-locked (only work with specific databases)
+- Unreliable (no recovery from crashes)
+- Unverifiable (hope data is correct)
+
+Stagi solves this by making migrations:
+- **Deterministic:** Same input always produces same output
+- **Auditable:** Every action is logged
+- **Safe:** Source never touched, target atomically committed
+- **Universal:** Works across any database with an adapter
+
+---
+
+## Implementation Checklist
+
+Build in this order:
+
+- [ ] Core state machine and stage transitions
+- [ ] Recovery journal system
+- [ ] Abstract DatabaseAdapter interface
+- [ ] SQLiteAdapter (simplest, start here)
+- [ ] PostgresAdapter
+- [ ] Migration execution engine (chunking, checkpointing)
+- [ ] Verification system
+- [ ] CLI interface
+- [ ] Configuration file parser
+- [ ] Backup system
+- [ ] Server/API interface
+- [ ] MySQLAdapter
+- [ ] Performance optimizations
+- [ ] Comprehensive testing
+
+---
+
+## Success Criteria
+
+You've succeeded when:
+
+1. You can migrate a 10GB SQLite database to PostgreSQL without touching the source
+2. You can kill the process mid-migration and it resumes correctly
+3. You can detect a single corrupted row in verification
+4. You can add a new database adapter without modifying core code
+5. The migration is fully auditable from logs
+6. The target database is either perfect or untouched (never in-between)
+
+---
+
+**Remember:** Simplicity, correctness, and explicit state transitions matter more than cleverness. Build something boring that works perfectly every time.

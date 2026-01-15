@@ -1,0 +1,35 @@
+# Example Stagi Migration Configuration
+
+source:
+  type: sqlite
+  path: ./source.db
+  
+target:
+  type: postgres
+  connection: user:password@localhost:5432/target_db
+  
+migration:
+  # Table filtering
+  include_tables:
+    - users
+    - orders
+    - products
+  exclude_tables:
+    - temp_*
+    - cache_*
+  
+  # Performance tuning
+  chunk_size: 10000
+  parallel_tables: 4
+  batch_size: 1000
+  
+  # Retry policy
+  max_retries: 3
+  retry_delay_ms: 1000
+  
+  # Verification
+  verification_level: standard
+  
+  # Backup
+  backup_before_migration: true
+  backup_retention_days: 7

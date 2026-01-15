@@ -1,0 +1,50 @@
+# Compiled binaries
+stagi
+stagi.exe
+stagi_wsl
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.dylib
+
+# Migration artifacts
+migration_*.log
+migration_*_recovery.jsonl
+*.db
+*.sqlite
+*.sqlite3
+
+# Data and schemas
+data/schemas/*.txt
+data/schemas/*.json
+
+# Backup files
+*.backup
+*_backup.*
+pg_hba_temp.conf
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Build directories
+build/
+dist/
+bin/
+obj/
+
+# Temporary files
+*.tmp
+*.temp
+.cache/
+
+# OS files
+Thumbs.db
+desktop.ini
