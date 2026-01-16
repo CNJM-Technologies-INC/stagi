@@ -37,7 +37,7 @@ Build four separate components with clear boundaries:
 - SQL syntax or database-specific features
 
 **Key responsibilities:**
-- State machine management (pre-flight → snapshot → prepare → migrate → verify → commit → cleanup)
+- State machine management (pre-flight -> snapshot -> prepare -> migrate -> verify -> commit -> cleanup)
 - Recovery journal management
 - Plugin/adapter registration and lifecycle
 
@@ -82,7 +82,7 @@ public:
 
 Each adapter handles:
 - Schema introspection (reading table structures, columns, types, constraints)
-- Type mapping (SQLite INTEGER → PostgreSQL BIGINT)
+- Type mapping (SQLite INTEGER -> PostgreSQL BIGINT)
 - Bulk data extraction (efficient chunked reads)
 - Bulk data ingestion (batched writes)
 - Transaction semantics (savepoints, isolation levels)
@@ -315,7 +315,7 @@ Implement two separate logs:
 
 ### 1. Operational Log (Human-Readable)
 ```
-2026-01-14 10:23:45 [INFO] Starting migration: sqlite://app.db → postgres://localhost/app
+2026-01-14 10:23:45 [INFO] Starting migration: sqlite://app.db -> postgres://localhost/app
 2026-01-14 10:23:46 [INFO] Pre-flight validation passed
 2026-01-14 10:23:47 [INFO] Source snapshot created
 2026-01-14 10:23:50 [INFO] Schema migrated: 15 tables, 87 columns

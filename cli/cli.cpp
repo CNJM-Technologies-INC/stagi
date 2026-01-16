@@ -27,6 +27,24 @@ public:
         else if (command == "resume") {
             return cmd_resume(argc, argv);
         }
+        else if (command == "--gtd" || command == "generate-test-data") {
+            // Check if running in interactive mode (no --target specified)
+            bool has_target = false;
+            for (int i = 2; i < argc; i++) {
+                if (std::string(argv[i]) == "--target") {
+                    has_target = true;
+                    break;
+                }
+            }
+            
+            if (!has_target) {
+                // Interactive mode
+                return InteractiveGTD::run();
+            } else {
+                // Command-line mode
+                return GenerateTestDataCommand::execute(argc, argv);
+            }
+        }
         else if (command == "list-adapters") {
             return cmd_list_adapters();
         }
@@ -41,7 +59,7 @@ public:
         else {
             std::cerr << "Unknown command: " << command << std::endl;
             print_usage();
-            return 1;
+            return 0;
         }
     }
     
@@ -425,21 +443,67 @@ private:
         std::cout << "  stagi verify --source <uri> --target <uri>\n";
         std::cout << "  stagi status --migration-id <id>\n";
         std::cout << "  stagi resume --migration-id <id>\n";
+        std::cout << "  stagi --gtd --target <uri> [options]\n";
         std::cout << "  stagi list-adapters\n";
         std::cout << "  stagi version\n";
         std::cout << "  stagi help\n\n";
+        
+        std::cout << "Core Commands:\n";
+        std::cout << "  migrate              Migrate data between databases\n";
+        std::cout << "  describe             Introspect and export database schema\n";
+        std::cout << "  verify               Verify data consistency between databases\n";
+        std::cout << "  status               Check migration status\n";
+        std::cout << "  resume               Resume a failed migration\n";
+        std::cout << "  list-adapters        List available database adapters\n\n";
+        
+        std::cout << "Utility Commands:\n";
+        std::cout << "  --gtd                Generate Test Data\n";
+        std::cout << "                       - Run without --target for interactive wizard\n";
+        std::cout << "                       - Run with --target for command-line mode\n\n";
+        
         std::cout << "Migration Options:\n";
         std::cout << "  --chunk-size <n>     Number of rows per chunk (default: 10000)\n";
         std::cout << "  --verify <level>     Verification level: none|basic|standard|full\n\n";
-        std::cout << "Connection URI format:\n";
-        std::cout << "  sqlite://path/to/database.db\n";
-        std::cout << "  postgres://user:pass@host:port/database\n";
-        std::cout << "  mysql://user:pass@host:port/database\n\n";
+        
+        std::cout << "Generate Test Data (--gtd):\n";
+        std::cout << "  Creates test databases with synthetic data for testing migrations.\n\n";
+        std::cout << "  Interactive Mode (Recommended for beginners):\n";
+        std::cout << "    stagi --gtd\n";
+        std::cout << "    - Step-by-step wizard guides you through the process\n";
+        std::cout << "    - Validates all inputs and tests connections\n";
+        std::cout << "    - Perfect for first-time users\n\n";
+        std::cout << "  Command-Line Mode (For automation):\n";
+        std::cout << "    stagi --gtd --target <uri> [options]\n";
+        std::cout << "    Required:\n";
+        std::cout << "      --target <uri>     Target database URI\n";
+        std::cout << "    Options:\n";
+        std::cout << "      --table <name>     Table name (default: test_table)\n";
+        std::cout << "      --rows <n>         Number of rows (default: 1000)\n";
+        std::cout << "      --batch-size <n>   Insert batch size (default: 1000)\n";
+        std::cout << "      --schema <def>     Custom schema (see examples)\n\n";
+        
+        std::cout << "Connection URI Formats:\n";
+        std::cout << "  SQLite:     sqlite://path/to/database.db\n";
+        std::cout << "  PostgreSQL: postgres://user:password@host:port/database\n";
+        std::cout << "  MySQL:      mysql://user:password@host:port/database\n\n";
+        
         std::cout << "Examples:\n";
-        std::cout << "  stagi migrate --source sqlite://app.db --target postgres://localhost/app\n";
-        std::cout << "  stagi describe --source sqlite://app.db\n";
-        std::cout << "  stagi describe --source postgres://localhost/app --format json\n";
-        std::cout << "  stagi list-adapters\n";
+        std::cout << "  # Interactive mode (easiest - just follow the prompts!)\n";
+        std::cout << "  stagi --gtd\n\n";
+        std::cout << "  # Migrate SQLite to PostgreSQL\n";
+        std::cout << "  stagi migrate --source sqlite://app.db --target postgres://user:pass@localhost/app\n\n";
+        std::cout << "  # Describe database schema\n";
+        std::cout << "  stagi describe --source sqlite://app.db --format json\n\n";
+        std::cout << "  # Generate test data (command-line mode)\n";
+        std::cout << "  stagi --gtd --target sqlite://test.db --rows 1000\n\n";
+        std::cout << "  # Generate 50000 rows in custom table\n";
+        std::cout << "  stagi --gtd --target sqlite://large.db --table users --rows 50000\n\n";
+        std::cout << "  # Custom schema with product data\n";
+        std::cout << "  stagi --gtd --target sqlite://products.db --table products --rows 1000 \\\n";
+        std::cout << "    --schema \"id:int:auto,sku:string:pattern:SKU-{i},name:string:pattern:Product {i}\"\n\n";
+        
+        std::cout << "For detailed help on a specific command, use:\n";
+        std::cout << "  stagi <command> --help\n";
     }
 };
 

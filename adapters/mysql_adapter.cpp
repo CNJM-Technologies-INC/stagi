@@ -126,7 +126,7 @@ public:
             Table table;
             table.name = table_name;
             
-            std::string desc_sql = "DESCRIBE " + table_name;
+            std::string desc_sql = "DESCRIBE " + quote_identifier(table_name);
             if (mysql_query(mysql, desc_sql.c_str()) != 0) {
                 continue;
             }
@@ -145,6 +145,33 @@ public:
                 mysql_free_result(res);
             }
             
+            // Get foreign keys
+            std::string fk_sql = 
+                "SELECT "
+                "    CONSTRAINT_NAME, "
+                "    COLUMN_NAME, "
+                "    REFERENCED_TABLE_NAME, "
+                "    REFERENCED_COLUMN_NAME "
+                "FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE "
+                "WHERE TABLE_SCHEMA = DATABASE() "
+                "    AND TABLE_NAME = '" + escape_sql(table_name) + "' "
+                "    AND REFERENCED_TABLE_NAME IS NOT NULL";
+            
+            if (mysql_query(mysql, fk_sql.c_str()) == 0) {
+                res = mysql_store_result(mysql);
+                if (res) {
+                    while ((row = mysql_fetch_row(res))) {
+                        ForeignKey fk;
+                        fk.name = row[0] ? row[0] : "";
+                        fk.column = row[1] ? row[1] : "";
+                        fk.referenced_table = row[2] ? row[2] : "";
+                        fk.referenced_column = row[3] ? row[3] : "";
+                        table.foreign_keys.push_back(fk);
+                    }
+                    mysql_free_result(res);
+                }
+            }
+            
             schema.tables.push_back(table);
         }
         
@@ -155,12 +182,12 @@ public:
         if (!connected) throw std::runtime_error("Not connected");
         
         std::stringstream sql;
-        sql << "CREATE TABLE IF NOT EXISTS " << table.name << " (";
+        sql << "CREATE TABLE IF NOT EXISTS " << quote_identifier(table.name) << " (";
         
         std::vector<std::string> pk_cols;
         for (size_t i = 0; i < table.columns.size(); ++i) {
             const auto& col = table.columns[i];
-            sql << col.name << " " << col.type;
+            sql << quote_identifier(col.name) << " " << col.type;
             if (!col.nullable) sql << " NOT NULL";
             if (!col.default_value.empty()) sql << " DEFAULT " << col.default_value;
             if (col.primary_key) pk_cols.push_back(col.name);
@@ -170,7 +197,7 @@ public:
         if (!pk_cols.empty()) {
             sql << ", PRIMARY KEY (";
             for (size_t i = 0; i < pk_cols.size(); ++i) {
-                sql << pk_cols[i];
+                sql << quote_identifier(pk_cols[i]);
                 if (i < pk_cols.size() - 1) sql << ", ";
             }
             sql << ")";
@@ -189,9 +216,10 @@ public:
         std::stringstream sql;
         sql << "CREATE ";
         if (index.unique) sql << "UNIQUE ";
-        sql << "INDEX " << index.name << " ON " << table_name << " (";
+        sql << "INDEX " << quote_identifier(index.name) 
+            << " ON " << quote_identifier(table_name) << " (";
         for (size_t i = 0; i < index.columns.size(); ++i) {
-            sql << index.columns[i];
+            sql << quote_identifier(index.columns[i]);
             if (i < index.columns.size() - 1) sql << ", ";
         }
         sql << ")";
@@ -204,7 +232,7 @@ public:
     size_t get_row_count(const std::string& table_name) override {
         if (!connected) throw std::runtime_error("Not connected");
         
-        std::string sql = "SELECT COUNT(*) FROM " + table_name;
+        std::string sql = "SELECT COUNT(*) FROM " + quote_identifier(table_name);
         if (mysql_query(mysql, sql.c_str()) != 0) {
             throw std::runtime_error("Failed to count rows: " + std::string(mysql_error(mysql)));
         }
@@ -232,7 +260,8 @@ public:
         chunk.chunk_id = offset / limit;
         
         std::stringstream sql;
-        sql << "SELECT * FROM " << table_name << " LIMIT " << limit << " OFFSET " << offset;
+        sql << "SELECT * FROM " << quote_identifier(table_name) 
+            << " LIMIT " << limit << " OFFSET " << offset;
         
         if (mysql_query(mysql, sql.str().c_str()) != 0) {
             throw std::runtime_error("Failed to read chunk: " + std::string(mysql_error(mysql)));
@@ -278,9 +307,9 @@ public:
         }
         
         std::stringstream sql;
-        sql << "INSERT INTO " << chunk.table_name << " (";
+        sql << "INSERT INTO " << quote_identifier(chunk.table_name) << " (";
         for (size_t i = 0; i < columns.size(); ++i) {
-            sql << "`" << columns[i] << "`";
+            sql << quote_identifier(columns[i]);
             if (i < columns.size() - 1) sql << ", ";
         }
         sql << ") VALUES ";
@@ -300,7 +329,8 @@ public:
             if (row_idx < chunk.rows.size() - 1) sql << ", ";
         }
         
-        sql << " ON DUPLICATE KEY UPDATE " << columns[0] << "=" << columns[0];
+        sql << " ON DUPLICATE KEY UPDATE " << quote_identifier(columns[0]) 
+            << "=" << quote_identifier(columns[0]);
         
         if (mysql_query(mysql, sql.str().c_str()) != 0) {
             throw std::runtime_error("Failed to insert rows: " + std::string(mysql_error(mysql)));
@@ -355,7 +385,7 @@ public:
         
         size_t hash = get_row_count(table_name);
         
-        std::string sql = "SELECT * FROM " + table_name;
+        std::string sql = "SELECT * FROM " + quote_identifier(table_name);
         if (mysql_query(mysql, sql.c_str()) == 0) {
             MYSQL_RES* res = mysql_store_result(mysql);
             if (res) {
@@ -388,6 +418,17 @@ public:
         caps.supports_bulk_insert = true;
         caps.max_batch_size = 1000;
         return caps;
+    }
+    
+    std::string quote_identifier(const std::string& name) override {
+        // MySQL uses backticks for identifiers
+        std::string result = "`";
+        for (char c : name) {
+            if (c == '`') result += "``";  // Escape backticks by doubling
+            else result += c;
+        }
+        result += "`";
+        return result;
     }
     
     std::string map_type(const std::string& source_type) override {

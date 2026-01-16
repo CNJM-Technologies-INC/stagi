@@ -64,6 +64,8 @@
 #include "executor/migration_executor.cpp"
 #include "core/engine.cpp"
 #include "cli/config_parser.cpp"
+#include "cli/utility_commands.cpp"
+#include "cli/interactive_gtd.cpp"
 #include "cli/cli.cpp"
 
 int main(int argc, char* argv[]) {

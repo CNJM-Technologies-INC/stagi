@@ -9,17 +9,6 @@ private:
     bool connected;
     bool in_transaction;
     
-    std::string quote_identifier(const std::string& name) {
-        // PostgreSQL uses double quotes for identifiers
-        std::string result = "\"";
-        for (char c : name) {
-            if (c == '"') result += "\"\"";  // Escape quotes by doubling
-            else result += c;
-        }
-        result += "\"";
-        return result;
-    }
-    
 public:
     PostgresAdapter(const std::string& conn_str) 
         : connection_string(conn_str), conn(nullptr), connected(false), in_transaction(false) {}
@@ -124,7 +113,7 @@ public:
             
             std::string col_sql = "SELECT column_name, data_type, is_nullable, column_default "
                                  "FROM information_schema.columns "
-                                 "WHERE table_schema = 'public' AND table_name = '" + table_name + "' "
+                                 "WHERE table_schema = 'public' AND table_name = '" + escape_sql(table_name) + "' "
                                  "ORDER BY ordinal_position";
             
             res = PQexec(conn, col_sql.c_str());
@@ -143,6 +132,38 @@ public:
                     col.semantic_type = infer_semantic_type(col.type);
                     
                     table.columns.push_back(col);
+                }
+            }
+            PQclear(res);
+            
+            // Get foreign keys
+            std::string fk_sql = 
+                "SELECT "
+                "    tc.constraint_name, "
+                "    kcu.column_name, "
+                "    ccu.table_name AS foreign_table_name, "
+                "    ccu.column_name AS foreign_column_name "
+                "FROM information_schema.table_constraints AS tc "
+                "JOIN information_schema.key_column_usage AS kcu "
+                "    ON tc.constraint_name = kcu.constraint_name "
+                "    AND tc.table_schema = kcu.table_schema "
+                "JOIN information_schema.constraint_column_usage AS ccu "
+                "    ON ccu.constraint_name = tc.constraint_name "
+                "    AND ccu.table_schema = tc.table_schema "
+                "WHERE tc.constraint_type = 'FOREIGN KEY' "
+                "    AND tc.table_schema = 'public' "
+                "    AND tc.table_name = '" + escape_sql(table_name) + "'";
+            
+            res = PQexec(conn, fk_sql.c_str());
+            if (PQresultStatus(res) == PGRES_TUPLES_OK) {
+                int fk_rows = PQntuples(res);
+                for (int i = 0; i < fk_rows; ++i) {
+                    ForeignKey fk;
+                    fk.name = PQgetvalue(res, i, 0);
+                    fk.column = PQgetvalue(res, i, 1);
+                    fk.referenced_table = PQgetvalue(res, i, 2);
+                    fk.referenced_column = PQgetvalue(res, i, 3);
+                    table.foreign_keys.push_back(fk);
                 }
             }
             PQclear(res);
@@ -305,9 +326,9 @@ public:
         }
         
         std::stringstream sql;
-        sql << "INSERT INTO " << chunk.table_name << " (";
+        sql << "INSERT INTO " << quote_identifier(chunk.table_name) << " (";
         for (size_t i = 0; i < columns.size(); ++i) {
-            sql << columns[i];
+            sql << quote_identifier(columns[i]);
             if (i < columns.size() - 1) sql << ", ";
         }
         sql << ") VALUES ";
@@ -406,7 +427,7 @@ public:
         
         size_t hash = get_row_count(table_name);
         
-        std::string sql = "SELECT * FROM " + table_name;
+        std::string sql = "SELECT * FROM " + quote_identifier(table_name);
         PGresult* res = PQexec(conn, sql.c_str());
         
         if (PQresultStatus(res) == PGRES_TUPLES_OK) {
@@ -439,6 +460,17 @@ public:
         caps.supports_bulk_insert = true;
         caps.max_batch_size = 1000;
         return caps;
+    }
+    
+    std::string quote_identifier(const std::string& name) override {
+        // PostgreSQL uses double quotes for identifiers
+        std::string result = "\"";
+        for (char c : name) {
+            if (c == '"') result += "\"\"";  // Escape quotes by doubling
+            else result += c;
+        }
+        result += "\"";
+        return result;
     }
     
     std::string map_type(const std::string& source_type) override {

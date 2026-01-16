@@ -10,17 +10,6 @@ private:
     bool connected;
     bool in_transaction;
     
-    std::string quote_identifier(const std::string& name) {
-        // SQLite uses double quotes for identifiers
-        std::string result = "\"";
-        for (char c : name) {
-            if (c == '"') result += "\"\"";  // Escape quotes by doubling
-            else result += c;
-        }
-        result += "\"";
-        return result;
-    }
-    
 public:
     SQLiteAdapter(const std::string& conn_str) 
         : db_path(conn_str), db(nullptr), connected(false), in_transaction(false) {}
@@ -84,7 +73,7 @@ public:
             Table table;
             table.name = table_name;
             
-            std::string pragma_sql = "PRAGMA table_info(" + table_name + ")";
+            std::string pragma_sql = "PRAGMA table_info(" + quote_identifier(table_name) + ")";
             if (sqlite3_prepare_v2(db, pragma_sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
                 continue;
             }
@@ -100,6 +89,20 @@ public:
                 table.columns.push_back(col);
             }
             sqlite3_finalize(stmt);
+            
+            // Get foreign keys
+            std::string fk_sql = "PRAGMA foreign_key_list(" + quote_identifier(table_name) + ")";
+            if (sqlite3_prepare_v2(db, fk_sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
+                while (sqlite3_step(stmt) == SQLITE_ROW) {
+                    ForeignKey fk;
+                    fk.name = table_name + "_fk_" + std::to_string(sqlite3_column_int(stmt, 0));
+                    fk.column = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+                    fk.referenced_table = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+                    fk.referenced_column = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4));
+                    table.foreign_keys.push_back(fk);
+                }
+                sqlite3_finalize(stmt);
+            }
             
             // Load metadata if available
             load_table_metadata(table);
@@ -434,6 +437,17 @@ public:
         caps.supports_bulk_insert = true;
         caps.max_batch_size = 500;
         return caps;
+    }
+    
+    std::string quote_identifier(const std::string& name) override {
+        // SQLite uses double quotes for identifiers
+        std::string result = "\"";
+        for (char c : name) {
+            if (c == '"') result += "\"\"";  // Escape quotes by doubling
+            else result += c;
+        }
+        result += "\"";
+        return result;
     }
     
     std::string map_type(const std::string& source_type) override {

@@ -39,6 +39,9 @@ public:
     
     // Type mapping
     virtual std::string map_type(const std::string& source_type) = 0;
+    
+    // Identifier quoting (for SQL injection prevention)
+    virtual std::string quote_identifier(const std::string& name) = 0;
 };
 
 // Adapter factory
