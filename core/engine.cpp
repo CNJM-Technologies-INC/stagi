@@ -139,9 +139,28 @@ private:
         logger.info("Introspected " + std::to_string(schema.tables.size()) + " tables");
         
         // Create tables in target
-        for (const auto& table : schema.tables) {
+        for (auto& table : schema.tables) {
             logger.info("Creating table '" + table.name + "'");
-            target_adapter->create_table(table);
+            
+            // Map column types from source to target using semantic types
+            Table mapped_table = table;
+            for (auto& col : mapped_table.columns) {
+                std::string original_type = col.type;
+                
+                // Use semantic type for intelligent mapping if available
+                if (!col.semantic_type.empty() && col.semantic_type != "unknown") {
+                    col.type = map_semantic_type_to_target(col.semantic_type);
+                } else {
+                    col.type = target_adapter->map_type(original_type);
+                }
+                
+                // Handle default values based on semantic type
+                if (!col.default_value.empty()) {
+                    col.default_value = map_default_value(col.default_value, col.semantic_type, col.type);
+                }
+            }
+            
+            target_adapter->create_table(mapped_table);
             
             // Create indexes (optionally defer)
             for (const auto& index : table.indexes) {
@@ -154,6 +173,80 @@ private:
             {"tables", std::to_string(schema.tables.size())}
         });
         return true;
+    }
+    
+    std::string map_semantic_type_to_target(const std::string& semantic_type) {
+        // Map semantic types to target database types
+        std::string target_type = config.target_type;
+        
+        if (target_type == "postgres") {
+            if (semantic_type == "boolean") return "BOOLEAN";
+            if (semantic_type == "integer") return "BIGINT";
+            if (semantic_type == "serial") return "BIGSERIAL";
+            if (semantic_type == "decimal") return "NUMERIC";
+            if (semantic_type == "float") return "DOUBLE PRECISION";
+            if (semantic_type == "string") return "TEXT";
+            if (semantic_type == "timestamp") return "TIMESTAMP";
+            if (semantic_type == "date") return "DATE";
+            if (semantic_type == "time") return "TIME";
+            if (semantic_type == "uuid") return "UUID";
+            if (semantic_type == "json") return "JSONB";
+            if (semantic_type == "binary") return "BYTEA";
+        } else if (target_type == "sqlite") {
+            if (semantic_type == "boolean") return "INTEGER";
+            if (semantic_type == "integer" || semantic_type == "serial") return "INTEGER";
+            if (semantic_type == "decimal" || semantic_type == "float") return "REAL";
+            if (semantic_type == "string" || semantic_type == "timestamp" || 
+                semantic_type == "date" || semantic_type == "time" || 
+                semantic_type == "uuid" || semantic_type == "json") return "TEXT";
+            if (semantic_type == "binary") return "BLOB";
+        }
+        
+        // Fallback to adapter's map_type
+        return target_adapter->map_type(semantic_type);
+    }
+    
+    std::string map_default_value(const std::string& default_val, 
+                                   const std::string& semantic_type,
+                                   const std::string& target_type) {
+        if (default_val.empty()) return "";
+        
+        std::string def = default_val;
+        std::string upper_def = def;
+        std::transform(upper_def.begin(), upper_def.end(), upper_def.begin(), ::toupper);
+        
+        // Remove database-specific functions
+        if (def.find("nextval") != std::string::npos ||
+            def.find("CURRENT_") != std::string::npos ||
+            def.find("now()") != std::string::npos ||
+            def.find("::") != std::string::npos) {
+            return "";
+        }
+        
+        // Handle boolean conversions
+        if (semantic_type == "boolean") {
+            if (config.target_type == "postgres") {
+                // Convert numeric to boolean
+                if (def == "0" || def == "'0'") return "false";
+                if (def == "1" || def == "'1'") return "true";
+                if (upper_def == "FALSE" || upper_def == "'F'") return "false";
+                if (upper_def == "TRUE" || upper_def == "'T'") return "true";
+            } else if (config.target_type == "sqlite") {
+                // Convert boolean to numeric
+                if (upper_def == "FALSE" || upper_def == "'F'" || def == "false") return "0";
+                if (upper_def == "TRUE" || upper_def == "'T'" || def == "true") return "1";
+            }
+        }
+        
+        // Handle timestamp/date defaults
+        if (semantic_type == "timestamp" || semantic_type == "date") {
+            if (upper_def.find("CURRENT") != std::string::npos || 
+                upper_def.find("NOW") != std::string::npos) {
+                return "";  // Remove time functions - they're database-specific
+            }
+        }
+        
+        return def;
     }
     
     bool migrate_data(const Schema& schema) {

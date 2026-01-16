@@ -3,9 +3,21 @@
 
 // Fix for GCC 15+ compatibility issues on Windows - MUST be before any includes
 #if defined(__MINGW32__) || defined(__MINGW64__)
+    #include <stdlib.h>
+    
+    // Prevent C++ stdlib from trying to use missing MinGW functions
     #define _GLIBCXX_HAVE_AT_QUICK_EXIT 0
     #define _GLIBCXX_HAVE_QUICK_EXIT 0
     #define _GLIBCXX_HAVE_TIMESPEC_GET 0
+    
+    // Provide stub implementations
+    extern "C" {
+        inline int at_quick_exit(void (*)(void)) { return 0; }
+        inline void quick_exit(int status) { exit(status); }
+        
+        struct timespec;
+        inline int timespec_get(struct timespec*, int) { return 0; }
+    }
 #endif
 
 #define STAGI_VERSION "1.0.0"

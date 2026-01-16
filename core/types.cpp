@@ -28,6 +28,11 @@ struct Column {
     bool nullable;
     std::string default_value;
     bool primary_key;
+    
+    // Metadata for preserving original type information across migrations
+    std::string original_type;      // Original type from source database
+    std::string semantic_type;      // Semantic type hint (e.g., "boolean", "timestamp", "uuid")
+    std::map<std::string, std::string> metadata;  // Additional metadata
 };
 
 struct ForeignKey {

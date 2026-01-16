@@ -126,6 +126,11 @@ public:
                     col.nullable = std::string(PQgetvalue(res, i, 2)) == "YES";
                     col.default_value = PQgetisnull(res, i, 3) ? "" : PQgetvalue(res, i, 3);
                     col.primary_key = false;
+                    
+                    // Store original type and infer semantic type
+                    col.original_type = col.type;
+                    col.semantic_type = infer_semantic_type(col.type);
+                    
                     table.columns.push_back(col);
                 }
             }
@@ -135,6 +140,25 @@ public:
         }
         
         return schema;
+    }
+    
+    std::string infer_semantic_type(const std::string& pg_type) {
+        std::string upper = to_upper(pg_type);
+        
+        if (upper.find("BOOL") != std::string::npos) return "boolean";
+        if (upper.find("TIMESTAMP") != std::string::npos) return "timestamp";
+        if (upper.find("DATE") != std::string::npos && upper.find("TIMESTAMP") == std::string::npos) return "date";
+        if (upper.find("TIME") != std::string::npos && upper.find("TIMESTAMP") == std::string::npos) return "time";
+        if (upper.find("UUID") != std::string::npos) return "uuid";
+        if (upper.find("JSON") != std::string::npos) return "json";
+        if (upper.find("SERIAL") != std::string::npos) return "serial";
+        if (upper.find("INT") != std::string::npos || upper.find("BIGINT") != std::string::npos) return "integer";
+        if (upper.find("NUMERIC") != std::string::npos || upper.find("DECIMAL") != std::string::npos) return "decimal";
+        if (upper.find("REAL") != std::string::npos || upper.find("DOUBLE") != std::string::npos) return "float";
+        if (upper.find("TEXT") != std::string::npos || upper.find("VARCHAR") != std::string::npos || upper.find("CHAR") != std::string::npos) return "string";
+        if (upper.find("BYTEA") != std::string::npos) return "binary";
+        
+        return "unknown";
     }
     
     void create_table(const Table& table) override {
@@ -274,7 +298,12 @@ public:
             sql << "(";
             for (size_t col_idx = 0; col_idx < columns.size(); ++col_idx) {
                 const auto& value = chunk.rows[row_idx].at(columns[col_idx]);
-                sql << "'" << escape_sql(value) << "'";
+                // Use NULL for empty strings (SQLite represents NULL as empty string)
+                if (value.empty()) {
+                    sql << "NULL";
+                } else {
+                    sql << "'" << escape_sql(value) << "'";
+                }
                 if (col_idx < columns.size() - 1) sql << ", ";
             }
             sql << ")";

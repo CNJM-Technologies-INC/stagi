@@ -54,7 +54,7 @@ public:
         Schema schema;
         
         // Get all tables
-        const char* sql = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'";
+        const char* sql = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != '__stagi_metadata__'";
         sqlite3_stmt* stmt;
         
         if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
@@ -89,6 +89,9 @@ public:
                 table.columns.push_back(col);
             }
             sqlite3_finalize(stmt);
+            
+            // Load metadata if available
+            load_table_metadata(table);
             
             schema.tables.push_back(table);
         }
@@ -128,6 +131,70 @@ public:
             std::string error = err_msg ? err_msg : "Unknown error";
             sqlite3_free(err_msg);
             throw std::runtime_error("Failed to create table: " + error);
+        }
+        
+        // Store metadata about original types for reverse migrations
+        store_table_metadata(table);
+    }
+    
+    void store_table_metadata(const Table& table) {
+        // Create metadata table if it doesn't exist
+        const char* create_meta = 
+            "CREATE TABLE IF NOT EXISTS __stagi_metadata__ ("
+            "table_name TEXT NOT NULL, "
+            "column_name TEXT NOT NULL, "
+            "original_type TEXT, "
+            "semantic_type TEXT, "
+            "metadata_json TEXT, "
+            "PRIMARY KEY (table_name, column_name))";
+        
+        char* err_msg = nullptr;
+        sqlite3_exec(db, create_meta, nullptr, nullptr, &err_msg);
+        if (err_msg) sqlite3_free(err_msg);
+        
+        // Insert metadata for each column
+        for (const auto& col : table.columns) {
+            if (!col.original_type.empty() || !col.semantic_type.empty()) {
+                std::stringstream insert_sql;
+                insert_sql << "INSERT OR REPLACE INTO __stagi_metadata__ "
+                          << "(table_name, column_name, original_type, semantic_type) VALUES ("
+                          << "'" << table.name << "', "
+                          << "'" << col.name << "', "
+                          << "'" << col.original_type << "', "
+                          << "'" << col.semantic_type << "')";
+                
+                sqlite3_exec(db, insert_sql.str().c_str(), nullptr, nullptr, &err_msg);
+                if (err_msg) sqlite3_free(err_msg);
+            }
+        }
+    }
+    
+    void load_table_metadata(Table& table) {
+        std::string sql = "SELECT column_name, original_type, semantic_type "
+                         "FROM __stagi_metadata__ WHERE table_name = '" + table.name + "'";
+        
+        sqlite3_stmt* stmt;
+        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
+            std::map<std::string, std::pair<std::string, std::string>> metadata;
+            
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                std::string col_name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+                std::string orig_type = sqlite3_column_text(stmt, 1) ? 
+                    reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1)) : "";
+                std::string sem_type = sqlite3_column_text(stmt, 2) ? 
+                    reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2)) : "";
+                
+                metadata[col_name] = {orig_type, sem_type};
+            }
+            sqlite3_finalize(stmt);
+            
+            // Apply metadata to columns
+            for (auto& col : table.columns) {
+                if (metadata.count(col.name)) {
+                    col.original_type = metadata[col.name].first;
+                    col.semantic_type = metadata[col.name].second;
+                }
+            }
         }
     }
     
@@ -338,15 +405,34 @@ public:
     std::string map_type(const std::string& source_type) override {
         std::string upper_type = to_upper(source_type);
         
+        // Handle Postgres types
+        if (upper_type.find("SERIAL") != std::string::npos || 
+            upper_type.find("BIGSERIAL") != std::string::npos) return "INTEGER";
+        if (upper_type.find("SMALLINT") != std::string::npos) return "INTEGER";
+        if (upper_type.find("BIGINT") != std::string::npos) return "INTEGER";
         if (upper_type.find("INT") != std::string::npos) return "INTEGER";
-        if (upper_type.find("CHAR") != std::string::npos || 
-            upper_type.find("TEXT") != std::string::npos) return "TEXT";
-        if (upper_type.find("REAL") != std::string::npos || 
-            upper_type.find("FLOAT") != std::string::npos ||
-            upper_type.find("DOUBLE") != std::string::npos) return "REAL";
-        if (upper_type.find("BLOB") != std::string::npos || 
-            upper_type.find("BINARY") != std::string::npos) return "BLOB";
+        if (upper_type.find("CHARACTER VARYING") != std::string::npos) return "TEXT";
+        if (upper_type.find("VARCHAR") != std::string::npos) return "TEXT";
+        if (upper_type.find("CHAR") != std::string::npos) return "TEXT";
+        if (upper_type.find("TEXT") != std::string::npos) return "TEXT";
+        if (upper_type.find("TIMESTAMP") != std::string::npos) return "TEXT";
+        if (upper_type.find("DATE") != std::string::npos) return "TEXT";
+        if (upper_type.find("TIME") != std::string::npos) return "TEXT";
+        if (upper_type.find("BOOLEAN") != std::string::npos) return "INTEGER";
+        if (upper_type.find("BOOL") != std::string::npos) return "INTEGER";
+        if (upper_type.find("DOUBLE PRECISION") != std::string::npos) return "REAL";
+        if (upper_type.find("REAL") != std::string::npos) return "REAL";
+        if (upper_type.find("FLOAT") != std::string::npos) return "REAL";
+        if (upper_type.find("NUMERIC") != std::string::npos) return "REAL";
+        if (upper_type.find("DECIMAL") != std::string::npos) return "REAL";
+        if (upper_type.find("BYTEA") != std::string::npos) return "BLOB";
+        if (upper_type.find("BLOB") != std::string::npos) return "BLOB";
+        if (upper_type.find("BINARY") != std::string::npos) return "BLOB";
+        if (upper_type.find("UUID") != std::string::npos) return "TEXT";
+        if (upper_type.find("JSON") != std::string::npos) return "TEXT";
+        if (upper_type.find("ARRAY") != std::string::npos) return "TEXT";
         
+        // Default fallback
         return "TEXT";
     }
     
