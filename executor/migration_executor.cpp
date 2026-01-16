@@ -51,13 +51,62 @@ public:
     
 private:
     std::vector<std::string> determine_table_order(const Schema& schema) {
-        // TODO: Implement topological sort based on foreign keys
-        // For now, just return tables in order
-        std::vector<std::string> order;
+        // Build dependency graph for topological sort
+        std::map<std::string, std::vector<std::string>> graph;  // table -> dependent tables
+        std::map<std::string, int> in_degree;  // table -> number of dependencies
+        
+        // Initialize all tables
         for (const auto& table : schema.tables) {
-            order.push_back(table.name);
+            in_degree[table.name] = 0;
+            graph[table.name] = std::vector<std::string>();
         }
-        return order;
+        
+        // Build graph from foreign keys
+        for (const auto& table : schema.tables) {
+            for (const auto& fk : table.foreign_keys) {
+                // Skip self-referential FKs (handle separately)
+                if (fk.referenced_table != table.name) {
+                    graph[fk.referenced_table].push_back(table.name);
+                    in_degree[table.name]++;
+                }
+            }
+        }
+        
+        // Kahn's algorithm for topological sort
+        std::queue<std::string> queue;
+        for (const auto& [table, degree] : in_degree) {
+            if (degree == 0) {
+                queue.push(table);
+            }
+        }
+        
+        std::vector<std::string> result;
+        while (!queue.empty()) {
+            std::string table = queue.front();
+            queue.pop();
+            result.push_back(table);
+            
+            // Reduce in-degree for dependent tables
+            for (const auto& dependent : graph[table]) {
+                in_degree[dependent]--;
+                if (in_degree[dependent] == 0) {
+                    queue.push(dependent);
+                }
+            }
+        }
+        
+        // Check for circular dependencies
+        if (result.size() != schema.tables.size()) {
+            logger.warn("Circular foreign key dependencies detected. Some tables may fail to migrate.");
+            // Add remaining tables (with circular deps) at the end
+            for (const auto& table : schema.tables) {
+                if (std::find(result.begin(), result.end(), table.name) == result.end()) {
+                    result.push_back(table.name);
+                }
+            }
+        }
+        
+        return result;
     }
     
     bool should_migrate_table(const std::string& table_name, const MigrationConfig& config) {

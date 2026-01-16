@@ -108,9 +108,22 @@ private:
         logger.info("Stage 2: Snapshot source");
         journal.write_stage_start(MigrationStage::SNAPSHOT);
         
+        // Set transaction isolation level for consistent snapshot
+        try {
+            if (config.isolation_level == "SERIALIZABLE") {
+                source_adapter->execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+                logger.info("Set source isolation level to SERIALIZABLE");
+            } else if (config.isolation_level == "REPEATABLE READ") {
+                source_adapter->execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+                logger.info("Set source isolation level to REPEATABLE READ");
+            }
+        } catch (const std::exception& e) {
+            logger.warn("Could not set isolation level: " + std::string(e.what()));
+        }
+        
         // Begin read transaction on source
         source_adapter->begin_transaction();
-        logger.info("Source snapshot created");
+        logger.info("Source snapshot created with " + config.isolation_level + " isolation");
         
         state_machine.transition_to(MigrationStage::PREPARE);
         journal.write_stage_complete(MigrationStage::SNAPSHOT);

@@ -9,6 +9,17 @@ private:
     bool connected;
     bool in_transaction;
     
+    std::string quote_identifier(const std::string& name) {
+        // PostgreSQL uses double quotes for identifiers
+        std::string result = "\"";
+        for (char c : name) {
+            if (c == '"') result += "\"\"";  // Escape quotes by doubling
+            else result += c;
+        }
+        result += "\"";
+        return result;
+    }
+    
 public:
     PostgresAdapter(const std::string& conn_str) 
         : connection_string(conn_str), conn(nullptr), connected(false), in_transaction(false) {}
@@ -165,12 +176,12 @@ public:
         if (!connected) throw std::runtime_error("Not connected");
         
         std::stringstream sql;
-        sql << "CREATE TABLE IF NOT EXISTS " << table.name << " (";
+        sql << "CREATE TABLE IF NOT EXISTS " << quote_identifier(table.name) << " (";
         
         std::vector<std::string> pk_cols;
         for (size_t i = 0; i < table.columns.size(); ++i) {
             const auto& col = table.columns[i];
-            sql << col.name << " " << col.type;
+            sql << quote_identifier(col.name) << " " << col.type;
             if (!col.nullable) sql << " NOT NULL";
             if (!col.default_value.empty()) sql << " DEFAULT " << col.default_value;
             if (col.primary_key) pk_cols.push_back(col.name);
@@ -180,7 +191,7 @@ public:
         if (!pk_cols.empty()) {
             sql << ", PRIMARY KEY (";
             for (size_t i = 0; i < pk_cols.size(); ++i) {
-                sql << pk_cols[i];
+                sql << quote_identifier(pk_cols[i]);
                 if (i < pk_cols.size() - 1) sql << ", ";
             }
             sql << ")";
@@ -203,9 +214,10 @@ public:
         std::stringstream sql;
         sql << "CREATE ";
         if (index.unique) sql << "UNIQUE ";
-        sql << "INDEX IF NOT EXISTS " << index.name << " ON " << table_name << " (";
+        sql << "INDEX IF NOT EXISTS " << quote_identifier(index.name) 
+            << " ON " << quote_identifier(table_name) << " (";
         for (size_t i = 0; i < index.columns.size(); ++i) {
-            sql << index.columns[i];
+            sql << quote_identifier(index.columns[i]);
             if (i < index.columns.size() - 1) sql << ", ";
         }
         sql << ")";
@@ -222,7 +234,7 @@ public:
     size_t get_row_count(const std::string& table_name) override {
         if (!connected) throw std::runtime_error("Not connected");
         
-        std::string sql = "SELECT COUNT(*) FROM " + table_name;
+        std::string sql = "SELECT COUNT(*) FROM " + quote_identifier(table_name);
         PGresult* res = PQexec(conn, sql.c_str());
         
         if (PQresultStatus(res) != PGRES_TUPLES_OK) {
@@ -248,7 +260,8 @@ public:
         chunk.chunk_id = offset / limit;
         
         std::stringstream sql;
-        sql << "SELECT * FROM " << table_name << " LIMIT " << limit << " OFFSET " << offset;
+        sql << "SELECT * FROM " << quote_identifier(table_name) 
+            << " LIMIT " << limit << " OFFSET " << offset;
         
         PGresult* res = PQexec(conn, sql.str().c_str());
         if (PQresultStatus(res) != PGRES_TUPLES_OK) {
@@ -266,9 +279,14 @@ public:
         }
         
         for (int r = 0; r < rows; ++r) {
-            std::map<std::string, std::string> row;
+            std::map<std::string, std::optional<std::string>> row;
             for (int c = 0; c < cols; ++c) {
-                row[col_names[c]] = PQgetisnull(res, r, c) ? "" : PQgetvalue(res, r, c);
+                // Properly distinguish NULL from empty string
+                if (PQgetisnull(res, r, c)) {
+                    row[col_names[c]] = std::nullopt;  // NULL value
+                } else {
+                    row[col_names[c]] = std::string(PQgetvalue(res, r, c));  // Value (could be empty string)
+                }
             }
             chunk.rows.push_back(row);
         }
@@ -297,12 +315,13 @@ public:
         for (size_t row_idx = 0; row_idx < chunk.rows.size(); ++row_idx) {
             sql << "(";
             for (size_t col_idx = 0; col_idx < columns.size(); ++col_idx) {
-                const auto& value = chunk.rows[row_idx].at(columns[col_idx]);
-                // Use NULL for empty strings (SQLite represents NULL as empty string)
-                if (value.empty()) {
-                    sql << "NULL";
+                const auto& opt_value = chunk.rows[row_idx].at(columns[col_idx]);
+                if (opt_value.has_value()) {
+                    // Has value (could be empty string)
+                    sql << "'" << escape_sql(opt_value.value()) << "'";
                 } else {
-                    sql << "'" << escape_sql(value) << "'";
+                    // NULL value
+                    sql << "NULL";
                 }
                 if (col_idx < columns.size() - 1) sql << ", ";
             }
@@ -368,6 +387,17 @@ public:
         if (!connected) throw std::runtime_error("Not connected");
         std::string sql = "ROLLBACK TO SAVEPOINT " + name;
         PGresult* res = PQexec(conn, sql.c_str());
+        PQclear(res);
+    }
+    
+    void execute(const std::string& sql) override {
+        if (!connected) throw std::runtime_error("Not connected");
+        PGresult* res = PQexec(conn, sql.c_str());
+        if (PQresultStatus(res) != PGRES_COMMAND_OK && PQresultStatus(res) != PGRES_TUPLES_OK) {
+            std::string error = PQerrorMessage(conn);
+            PQclear(res);
+            throw std::runtime_error("Failed to execute SQL: " + error);
+        }
         PQclear(res);
     }
     

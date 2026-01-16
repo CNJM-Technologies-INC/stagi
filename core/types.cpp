@@ -62,7 +62,8 @@ struct Schema {
 struct DataChunk {
     std::string table_name;
     size_t chunk_id;
-    std::vector<std::map<std::string, std::string>> rows;
+    // Use optional to distinguish NULL from empty string
+    std::vector<std::map<std::string, std::optional<std::string>>> rows;
 };
 
 struct MigrationConfig {
@@ -82,9 +83,16 @@ struct MigrationConfig {
     size_t max_retries = 3;
     size_t retry_delay_ms = 1000;
     
+    // Safety limits
+    size_t max_row_size_mb = 100;  // Max size per row in MB
+    size_t max_memory_mb = 2048;   // Max memory usage in MB
+    
     VerificationLevel verification_level = VerificationLevel::STANDARD;
     bool backup_before_migration = true;
     size_t backup_retention_days = 7;
+    
+    // Transaction isolation
+    std::string isolation_level = "REPEATABLE READ";  // or "SERIALIZABLE"
 };
 
 struct MigrationProgress {

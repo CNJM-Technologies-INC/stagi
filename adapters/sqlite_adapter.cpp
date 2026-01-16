@@ -10,6 +10,17 @@ private:
     bool connected;
     bool in_transaction;
     
+    std::string quote_identifier(const std::string& name) {
+        // SQLite uses double quotes for identifiers
+        std::string result = "\"";
+        for (char c : name) {
+            if (c == '"') result += "\"\"";  // Escape quotes by doubling
+            else result += c;
+        }
+        result += "\"";
+        return result;
+    }
+    
 public:
     SQLiteAdapter(const std::string& conn_str) 
         : db_path(conn_str), db(nullptr), connected(false), in_transaction(false) {}
@@ -103,12 +114,12 @@ public:
         if (!connected) throw std::runtime_error("Not connected");
         
         std::stringstream sql;
-        sql << "CREATE TABLE IF NOT EXISTS " << table.name << " (";
+        sql << "CREATE TABLE IF NOT EXISTS " << quote_identifier(table.name) << " (";
         
         std::vector<std::string> pk_cols;
         for (size_t i = 0; i < table.columns.size(); ++i) {
             const auto& col = table.columns[i];
-            sql << col.name << " " << col.type;
+            sql << quote_identifier(col.name) << " " << col.type;
             if (!col.nullable) sql << " NOT NULL";
             if (!col.default_value.empty()) sql << " DEFAULT " << col.default_value;
             if (col.primary_key) pk_cols.push_back(col.name);
@@ -118,7 +129,7 @@ public:
         if (!pk_cols.empty()) {
             sql << ", PRIMARY KEY (";
             for (size_t i = 0; i < pk_cols.size(); ++i) {
-                sql << pk_cols[i];
+                sql << quote_identifier(pk_cols[i]);
                 if (i < pk_cols.size() - 1) sql << ", ";
             }
             sql << ")";
@@ -204,9 +215,10 @@ public:
         std::stringstream sql;
         sql << "CREATE ";
         if (index.unique) sql << "UNIQUE ";
-        sql << "INDEX IF NOT EXISTS " << index.name << " ON " << table_name << " (";
+        sql << "INDEX IF NOT EXISTS " << quote_identifier(index.name) 
+            << " ON " << quote_identifier(table_name) << " (";
         for (size_t i = 0; i < index.columns.size(); ++i) {
-            sql << index.columns[i];
+            sql << quote_identifier(index.columns[i]);
             if (i < index.columns.size() - 1) sql << ", ";
         }
         sql << ")";
@@ -222,7 +234,7 @@ public:
     size_t get_row_count(const std::string& table_name) override {
         if (!connected) throw std::runtime_error("Not connected");
         
-        std::string sql = "SELECT COUNT(*) FROM " + table_name;
+        std::string sql = "SELECT COUNT(*) FROM " + quote_identifier(table_name);
         sqlite3_stmt* stmt;
         
         if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
@@ -246,7 +258,8 @@ public:
         chunk.chunk_id = offset / limit;
         
         std::stringstream sql;
-        sql << "SELECT * FROM " << table_name << " LIMIT " << limit << " OFFSET " << offset;
+        sql << "SELECT * FROM " << quote_identifier(table_name) 
+            << " LIMIT " << limit << " OFFSET " << offset;
         
         sqlite3_stmt* stmt;
         if (sqlite3_prepare_v2(db, sql.str().c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
@@ -260,10 +273,15 @@ public:
         }
         
         while (sqlite3_step(stmt) == SQLITE_ROW) {
-            std::map<std::string, std::string> row;
+            std::map<std::string, std::optional<std::string>> row;
             for (int i = 0; i < col_count; ++i) {
-                const char* val = reinterpret_cast<const char*>(sqlite3_column_text(stmt, i));
-                row[col_names[i]] = val ? val : "";
+                // Properly distinguish NULL from empty string
+                if (sqlite3_column_type(stmt, i) == SQLITE_NULL) {
+                    row[col_names[i]] = std::nullopt;  // NULL value
+                } else {
+                    const char* val = reinterpret_cast<const char*>(sqlite3_column_text(stmt, i));
+                    row[col_names[i]] = val ? std::string(val) : "";  // Empty string or value
+                }
             }
             chunk.rows.push_back(row);
         }
@@ -282,9 +300,9 @@ public:
         }
         
         std::stringstream sql;
-        sql << "INSERT INTO " << chunk.table_name << " (";
+        sql << "INSERT INTO " << quote_identifier(chunk.table_name) << " (";
         for (size_t i = 0; i < columns.size(); ++i) {
-            sql << columns[i];
+            sql << quote_identifier(columns[i]);
             if (i < columns.size() - 1) sql << ", ";
         }
         sql << ") VALUES (";
@@ -301,8 +319,14 @@ public:
         
         for (const auto& row : chunk.rows) {
             for (size_t i = 0; i < columns.size(); ++i) {
-                const auto& value = row.at(columns[i]);
-                sqlite3_bind_text(stmt, i + 1, value.c_str(), -1, SQLITE_TRANSIENT);
+                const auto& opt_value = row.at(columns[i]);
+                if (opt_value.has_value()) {
+                    // Has value (could be empty string)
+                    sqlite3_bind_text(stmt, i + 1, opt_value.value().c_str(), -1, SQLITE_TRANSIENT);
+                } else {
+                    // NULL value
+                    sqlite3_bind_null(stmt, i + 1);
+                }
             }
             
             if (sqlite3_step(stmt) != SQLITE_DONE) {
@@ -361,6 +385,16 @@ public:
         char* err_msg = nullptr;
         sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &err_msg);
         if (err_msg) sqlite3_free(err_msg);
+    }
+    
+    void execute(const std::string& sql) override {
+        if (!connected) throw std::runtime_error("Not connected");
+        char* err_msg = nullptr;
+        if (sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &err_msg) != SQLITE_OK) {
+            std::string error = err_msg ? err_msg : "Unknown error";
+            sqlite3_free(err_msg);
+            throw std::runtime_error("Failed to execute SQL: " + error);
+        }
     }
     
     std::string compute_checksum(const std::string& table_name) override {

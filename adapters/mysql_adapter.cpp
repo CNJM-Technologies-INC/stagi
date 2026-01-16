@@ -253,9 +253,13 @@ public:
         
         MYSQL_ROW row;
         while ((row = mysql_fetch_row(res))) {
-            std::map<std::string, std::string> data_row;
+            std::map<std::string, std::optional<std::string>> data_row;
             for (unsigned int i = 0; i < num_fields; ++i) {
-                data_row[col_names[i]] = row[i] ? row[i] : "";
+                if (row[i]) {
+                    data_row[col_names[i]] = std::string(row[i]);
+                } else {
+                    data_row[col_names[i]] = std::nullopt;
+                }
             }
             chunk.rows.push_back(data_row);
         }
@@ -284,8 +288,12 @@ public:
         for (size_t row_idx = 0; row_idx < chunk.rows.size(); ++row_idx) {
             sql << "(";
             for (size_t col_idx = 0; col_idx < columns.size(); ++col_idx) {
-                const auto& value = chunk.rows[row_idx].at(columns[col_idx]);
-                sql << "'" << escape_sql(value) << "'";
+                const auto& opt_value = chunk.rows[row_idx].at(columns[col_idx]);
+                if (opt_value.has_value()) {
+                    sql << "'" << escape_sql(opt_value.value()) << "'";
+                } else {
+                    sql << "NULL";
+                }
                 if (col_idx < columns.size() - 1) sql << ", ";
             }
             sql << ")";
@@ -333,6 +341,13 @@ public:
         if (!connected) throw std::runtime_error("Not connected");
         std::string sql = "ROLLBACK TO SAVEPOINT " + name;
         mysql_query(mysql, sql.c_str());
+    }
+    
+    void execute(const std::string& sql) override {
+        if (!connected) throw std::runtime_error("Not connected");
+        if (mysql_query(mysql, sql.c_str()) != 0) {
+            throw std::runtime_error("Failed to execute SQL: " + std::string(mysql_error(mysql)));
+        }
     }
     
     std::string compute_checksum(const std::string& table_name) override {

@@ -28,6 +28,9 @@ public:
     virtual void create_savepoint(const std::string& name) = 0;
     virtual void rollback_to_savepoint(const std::string& name) = 0;
     
+    // SQL execution (for setting isolation levels, etc.)
+    virtual void execute(const std::string& sql) = 0;
+    
     // Verification
     virtual std::string compute_checksum(const std::string& table_name) = 0;
     

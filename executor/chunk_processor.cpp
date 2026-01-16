@@ -7,6 +7,19 @@ private:
     Logger& logger;
     RecoveryJournal& journal;
     
+    size_t estimate_chunk_memory(const DataChunk& chunk) {
+        size_t total = 0;
+        for (const auto& row : chunk.rows) {
+            for (const auto& [key, opt_val] : row) {
+                total += key.size();
+                if (opt_val.has_value()) {
+                    total += opt_val.value().size();
+                }
+            }
+        }
+        return total;
+    }
+    
 public:
     ChunkProcessor(Logger& log, RecoveryJournal& jrnl) 
         : logger(log), journal(jrnl) {}
@@ -21,6 +34,7 @@ public:
         size_t offset = 0;
         size_t chunk_id = 0;
         size_t rows_migrated = 0;
+        size_t adaptive_chunk_size = chunk_size;
         
         while (offset < total_rows) {
             bool success = false;
@@ -29,10 +43,22 @@ public:
             while (!success && attempt < max_retries) {
                 try {
                     // Read chunk from source
-                    DataChunk chunk = source.read_chunk(table_name, offset, chunk_size);
+                    DataChunk chunk = source.read_chunk(table_name, offset, adaptive_chunk_size);
                     
                     if (chunk.rows.empty()) {
                         break; // No more data
+                    }
+                    
+                    // Check memory usage
+                    size_t chunk_memory = estimate_chunk_memory(chunk);
+                    size_t chunk_memory_mb = chunk_memory / (1024 * 1024);
+                    
+                    if (chunk_memory_mb > 100) {  // More than 100MB
+                        logger.warn("Chunk size too large (" + std::to_string(chunk_memory_mb) + 
+                                   "MB), reducing chunk size");
+                        adaptive_chunk_size = adaptive_chunk_size / 2;
+                        if (adaptive_chunk_size < 100) adaptive_chunk_size = 100;
+                        continue;  // Retry with smaller chunk
                     }
                     
                     // Write chunk to target
@@ -46,7 +72,8 @@ public:
                     logger.info("Table '" + table_name + "': " + 
                                std::to_string(rows_migrated) + "/" + 
                                std::to_string(total_rows) + " rows (" + 
-                               std::to_string(percent) + "%)");
+                               std::to_string(percent) + "%) [" +
+                               std::to_string(chunk_memory_mb) + "MB]");
                     
                     success = true;
                     
@@ -67,7 +94,7 @@ public:
                 return false;
             }
             
-            offset += chunk_size;
+            offset += adaptive_chunk_size;
             chunk_id++;
         }
         
